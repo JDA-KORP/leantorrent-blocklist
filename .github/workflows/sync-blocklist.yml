@@ -1,0 +1,122 @@
+name: Build & Sync IP Blocklist
+
+on:
+  schedule:
+    # Runs daily at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-blocklist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download, merge, and compress blocklists
+        run: |
+          python3 - << 'EOF'
+          import gzip
+          import ipaddress
+          import re
+          import urllib.request
+
+          FEEDS = [
+              ("Anti-P2P Level 1", "https://raw.githubusercontent.com/Naunter/BT_BlockLists/master/bt_blocklists.gz"),
+              ("FireHOL Level 1", "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset"),
+              ("Spamhaus DROP", "https://www.spamhaus.org/drop/drop.txt"),
+          ]
+
+          p2p_re = re.compile(r'^(?P<desc>[^:#]*):(?P<start>\d{1,3}(?:\.\d{1,3}){3})-(?P<end>\d{1,3}(?:\.\d{1,3}){3})$')
+          cidr_re = re.compile(r'^(?P<cidr>\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})')
+
+          ranges = []
+
+          for name, url in FEEDS:
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "LeanTorrent-Blocklist-Sync/1.0"})
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read()
+                  if raw[:2] == b'\x1f\x8b':
+                      raw = gzip.decompress(raw)
+                  text = raw.decode('utf-8', errors='ignore')
+              except Exception as exc:
+                  print(f"Warning: failed to fetch {name} ({url}): {exc}")
+                  continue
+
+              count = 0
+              for line in text.splitlines():
+                  line = line.strip()
+                  if not line or line.startswith('#') or line.startswith(';'):
+                      continue
+
+                  m_p2p = p2p_re.match(line)
+                  if m_p2p:
+                      try:
+                          s = int(ipaddress.IPv4Address(m_p2p.group('start')))
+                          e = int(ipaddress.IPv4Address(m_p2p.group('end')))
+                          if s <= e:
+                              desc = (m_p2p.group('desc').strip() or name).replace(':', '-')
+                              ranges.append((s, e, desc))
+                              count += 1
+                      except ValueError:
+                          pass
+                      continue
+
+                  m_cidr = cidr_re.match(line)
+                  if m_cidr:
+                      try:
+                          net = ipaddress.IPv4Network(m_cidr.group('cidr'), strict=False)
+                          ranges.append((int(net.network_address), int(net.broadcast_address), name))
+                          count += 1
+                      except ValueError:
+                          pass
+
+              print(f"Loaded {count} entries from {name}")
+
+          if not ranges:
+              raise RuntimeError("No IP ranges parsed from any upstream feed; aborting commit.")
+
+          # Sort and merge overlapping/adjacent IPv4 ranges
+          ranges.sort(key=lambda r: (r[0], r[1]))
+          merged = []
+          cur_s, cur_e, cur_desc = ranges[0]
+          for s, e, desc in ranges[1:]:
+              if s <= cur_e + 1:
+                  if e > cur_e:
+                      cur_e = e
+              else:
+                  merged.append((cur_s, cur_e, cur_desc))
+                  cur_s, cur_e, cur_desc = s, e, desc
+          merged.append((cur_s, cur_e, cur_desc))
+
+          print(f"Total merged IPv4 ranges: {len(merged)}")
+
+          with gzip.open("blocklist.p2p.gz", "wb", compresslevel=9) as out:
+              header = f"# LeanTorrent Auto-Compiled IP Blocklist ({len(merged)} merged IPv4 ranges)\n"
+              out.write(header.encode("utf-8"))
+              for s, e, desc in merged:
+                  s_ip = ipaddress.IPv4Address(s)
+                  e_ip = ipaddress.IPv4Address(e)
+                  out.write(f"{desc}:{s_ip}-{e_ip}\n".encode("utf-8"))
+          EOF
+
+      - name: Commit updated blocklist if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add blocklist.p2p.gz
+          if git diff --cached --quiet; then
+            echo "No changes to blocklist.p2p.gz"
+          else
+            git commit -m "chore: update compiled blocklist.p2p.gz"
+            git push
+          fi
